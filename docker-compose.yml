@@ -25,3 +25,70 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
+
+  # Two instances sharing one Redis, which is the whole point: it demonstrates
+  # that a client's limit holds across replicas instead of being granted once
+  # per instance.
+  gatekeeper-a: &gatekeeper
+    build: .
+    container_name: gatekeeper-a
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: redis
+      SPRING_DATA_REDIS_HOST: redis
+      GATEKEEPER_RATELIMIT_CAPACITY: "20"
+      GATEKEEPER_RATELIMIT_REFILL_PER_SECOND: "10"
+      # Each instance proxies to its own simulator, so the routing demo works
+      # without a separate upstream service.
+      GATEKEEPER_GATEWAY_UPSTREAM_BASE_URL: http://localhost:8080/upstream
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8080/actuator/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+
+  gatekeeper-b:
+    <<: *gatekeeper
+    container_name: gatekeeper-b
+    ports:
+      - "8081:8080"
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: gatekeeper-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=6h
+    depends_on:
+      - gatekeeper-a
+      - gatekeeper-b
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    container_name: gatekeeper-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      # Anonymous admin access: this is a local demo stack, not something to
+      # expose. Do not copy these settings to a deployed environment.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_USERS_DEFAULT_THEME: dark
+    volumes:
+      # Provisioned from files so the dashboard exists on first boot. A
+      # hand-built dashboard living only in Grafana's database would be lost
+      # the moment the volume is removed, and could not be code reviewed.
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus

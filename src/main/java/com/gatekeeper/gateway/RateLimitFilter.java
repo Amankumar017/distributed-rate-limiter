@@ -2,6 +2,7 @@ package com.gatekeeper.gateway;
 
 import com.gatekeeper.config.RateLimitProperties;
 import com.gatekeeper.limiter.RateLimiter;
+import com.gatekeeper.metrics.GatewayMetrics;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -39,6 +40,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
     private final ClientKeyResolver keyResolver;
     private final RateLimitProperties properties;
     private final ObjectMapper objectMapper;
+    private final GatewayMetrics metrics;
 
     /**
      * Constructor injection. Spring supplies each dependency at startup, which
@@ -49,11 +51,13 @@ public class RateLimitFilter extends OncePerRequestFilter {
     public RateLimitFilter(RateLimiterProvider provider,
                            ClientKeyResolver keyResolver,
                            RateLimitProperties properties,
-                           ObjectMapper objectMapper) {
+                           ObjectMapper objectMapper,
+                           GatewayMetrics metrics) {
         this.provider = provider;
         this.keyResolver = keyResolver;
         this.properties = properties;
         this.objectMapper = objectMapper;
+        this.metrics = metrics;
     }
 
     /**
@@ -87,11 +91,13 @@ public class RateLimitFilter extends OncePerRequestFilter {
         response.setHeader(HEADER_ALGORITHM, limiter.name());
 
         if (limiter.tryConsume()) {
+            metrics.recordAllowed();
             response.setHeader(HEADER_REMAINING, String.valueOf(limiter.availableTokens()));
             chain.doFilter(request, response);
             return;
         }
 
+        metrics.recordRejected();
         reject(response, limiter, clientId);
     }
 

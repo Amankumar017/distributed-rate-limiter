@@ -1,0 +1,11 @@
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    access: proxy
+    # Service name on the compose network, not localhost -- inside the Grafana
+    # container, localhost is Grafana itself.
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false

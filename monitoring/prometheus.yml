@@ -1,0 +1,20 @@
+global:
+  # Frequent enough to see a circuit breaker open and close within a demo,
+  # without generating pointless volume.
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: gatekeeper
+    metrics_path: /actuator/prometheus
+    static_configs:
+      # Both gateway instances, so the dashboard shows that rate limits hold
+      # across replicas rather than per-instance.
+      - targets:
+          - gatekeeper-a:8080
+          - gatekeeper-b:8080
+
+  - job_name: prometheus
+    static_configs:
+      - targets:
+          - localhost:9090

@@ -1,0 +1,19 @@
+# Everything here would be uploaded to the Docker daemon as build context and
+# then thrown away. Excluding it speeds up builds and, more importantly, keeps
+# host build output from shadowing what the image builds for itself.
+target/
+.git/
+.gitignore
+.gitattributes
+
+# Working notes, not part of the application.
+docs/
+
+# The monitoring stack is mounted by compose at runtime, not baked into the image.
+monitoring/
+
+.idea/
+.vscode/
+*.iml
+HELP.md
+README.md

@@ -33,6 +33,10 @@ This project works through both problems and measures the result.
 - **Configurable at runtime** — store, algorithm, capacity and refill rate bind from configuration
   and are validated at startup
 - **Health endpoints exempt** from limiting, so a traffic spike cannot fail a liveness probe
+- **Prometheus metrics and a provisioned Grafana dashboard**, covering throttling decisions,
+  circuit breaker state and latency percentiles
+- **Runs as a container stack** — two gateway instances, Redis, Prometheus and Grafana via one
+  `docker compose up`
 
 ## Architecture
 
@@ -73,6 +77,29 @@ executes before Spring MVC dispatch, so a rejected request costs no handler reso
 binding and no database call — which is the entire point of shedding load early.
 
 ## Results
+
+### Throughput
+
+200 concurrent clients across 50 API keys, 20 seconds, JVM warmed, 12-core machine:
+
+| Store | Throughput | p50 | p95 | p99 | p99.9 | Errors |
+|---|---|---|---|---|---|---|
+| In-memory | **18,707 req/s** | 9.8 ms | 20.3 ms | 29.4 ms | 46.8 ms | 0 |
+| Redis | **3,548 req/s** | 56.1 ms | 87.2 ms | 111.1 ms | 149.3 ms | 0 |
+
+The gap is the cost of correctness across instances: one Redis round trip per request.
+
+Two caveats worth stating. Redis ran in Docker Desktop on Windows, which routes through WSL2 with
+port forwarding, so the distributed figure is pessimistic relative to Redis on the same Linux host.
+And the generator is closed-loop — each worker waits for a response before sending again — so it
+under-reports latency under saturation compared to an open-loop tool such as k6 or wrk2.
+
+Reproduce with:
+
+```bash
+./mvnw -q compile
+java -cp target/classes com.gatekeeper.loadtest.LoadTest http://localhost:8080/api/hello 200 20 50
+```
 
 ### Correctness under concurrency
 
@@ -182,9 +209,28 @@ Client errors do not trip it: ten upstream 400s left the failure rate at 0.0 and
 
 Requires JDK 21. Maven is not needed — the wrapper downloads it.
 
+### Full stack in containers
+
+Two gateway instances behind one Redis, with Prometheus and Grafana:
+
 ```bash
-docker compose up -d       # Redis on :6379
-./mvnw test                # 30 tests
+docker compose up -d --build
+```
+
+| Service | URL |
+|---|---|
+| Gateway A | http://localhost:8080 |
+| Gateway B | http://localhost:8081 |
+| Grafana dashboard | http://localhost:3000 |
+| Prometheus | http://localhost:9090 |
+
+Grafana opens straight onto the "Gatekeeper" dashboard — no login, since the stack is local-only.
+
+### Running from source
+
+```bash
+docker compose up -d redis # Redis on :6379
+./mvnw test                # 54 tests
 ./mvnw spring-boot:run     # starts on :8080, in-memory store
 ```
 
@@ -262,8 +308,10 @@ fails when Redis is unreachable, so a fresh checkout still builds green.
 - [ ] Sliding window log and sliding window counter algorithms
 - [ ] Bulkhead limiting concurrent in-flight calls per upstream
 - [ ] Per-route breakers rather than one global breaker
-- [ ] Prometheus metrics and a Grafana dashboard
-- [ ] Load testing with Gatling, and Docker Compose deployment
+- [x] Prometheus metrics and a provisioned Grafana dashboard
+- [x] Container stack and a virtual-thread load generator
+- [ ] Open-loop load generation (k6 or wrk2) to remove coordinated omission
+- [ ] Prometheus alerting rules — metrics nobody looks at are not monitoring
 
 ## Tech stack
 
