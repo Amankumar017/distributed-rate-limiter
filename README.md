@@ -1,0 +1,168 @@
+# Gatekeeper
+
+A distributed rate limiter and API gateway built in Java 21 and Spring Boot 4.
+
+Rate limiting algorithms are implemented from scratch rather than pulled from a library, so the
+concurrency, atomicity and failure-mode decisions are explicit and testable.
+
+## Why this exists
+
+Every public API needs to bound how much traffic a single client can consume. Doing that correctly
+is harder than it looks: the counter update is a read-modify-write, which races under concurrency,
+and the state has to be shared once the service runs on more than one instance.
+
+This project works through both problems and measures the result.
+
+## Features
+
+- **Token bucket rate limiting** with lazy, arithmetic refill — no background timer threads
+- **Three implementations** behind one interface: unsynchronised (a benchmark baseline),
+  lock-based, and lock-free via compare-and-swap
+- **Per-client isolation** — each API key gets an independent budget, so one noisy client cannot
+  consume another's quota
+- **Standards-compliant HTTP** — `429 Too Many Requests` with `Retry-After` and `X-RateLimit-*`
+  headers
+- **Configurable at runtime** — algorithm, capacity and refill rate bind from configuration and are
+  validated at startup
+- **Health endpoints exempt** from limiting, so a traffic spike cannot fail a liveness probe
+
+## Architecture
+
+```
+Request
+   |
+   v
+RateLimitFilter  (servlet filter, highest precedence)
+   |
+   +-- ClientKeyResolver ---> API key, else client IP
+   |
+   +-- RateLimiterRegistry --> ConcurrentHashMap<clientId, RateLimiter>
+   |
+   +-- allowed? --- no ---> 429 + Retry-After   (controller never runs)
+   |
+  yes
+   |
+   v
+DispatcherServlet -> Controller
+```
+
+Rate limiting runs as a **servlet filter** rather than an interceptor or an AOP aspect. A filter
+executes before Spring MVC dispatch, so a rejected request costs no handler resolution, no argument
+binding and no database call — which is the entire point of shedding load early.
+
+## Results
+
+### Correctness under concurrency
+
+10 threads issuing 200 requests each against a bucket of capacity 1,000:
+
+| Implementation | Admitted (expected 1,000) | Verdict |
+|---|---|---|
+| `TokenBucket` (unsynchronised) | up to **2,000** | leaks 100% of its quota |
+| `SynchronizedTokenBucket` | 1,000 every run | correct |
+| `LockFreeTokenBucket` | 1,000 every run | correct |
+
+The unsynchronised version is retained deliberately as a baseline: `availableTokens -= 1` is a
+read-modify-write, so two threads can both observe the last token and both be admitted.
+
+### Throughput
+
+Capacity above the offered load, so every request takes the full read-modify-write path
+(12-core machine, JVM warmed):
+
+| Implementation | Throughput |
+|---|---|
+| `SynchronizedTokenBucket` | 19.3M ops/s |
+| `LockFreeTokenBucket` | 5.2M ops/s |
+
+The lock-free version is slower **in this benchmark** because all 10 threads contend on a single
+bucket: most CAS attempts fail and retry, and each success allocates a new state object. Real
+traffic spreads across many API keys, so per-bucket contention is close to zero and the lock-free
+implementation is the better default — which is why it ships as the default.
+
+## Design decisions
+
+**Lazy refill instead of a background timer.** A scheduled task per bucket would mean one thread per
+API key, which does not scale. Tokens are instead computed on read as `elapsed x rate`, capped at
+capacity — mathematically identical, O(1) per request, zero background threads.
+
+**`System.nanoTime()` rather than `currentTimeMillis()`.** Wall-clock time can jump backwards when
+NTP corrects the system clock, which would make the elapsed-time calculation negative and corrupt
+the bucket. `nanoTime()` is monotonic.
+
+**Fractional token accounting.** Token counts are stored as `double`. With integer arithmetic a
+refill of less than one token truncates to zero, so a slow-refilling bucket would never refill.
+
+**`computeIfAbsent` for bucket creation.** `containsKey` followed by `put` is a check-then-act race:
+two threads can both create a bucket and one silently replaces the other, granting that client a
+fresh full budget.
+
+## Known limitations
+
+- **The registry does not evict.** Every distinct client is remembered for the lifetime of the
+  process, so a caller sending random API keys drives unbounded memory growth. Redis-backed state
+  with a per-key TTL addresses this and is the next milestone. `GET /api/limits` exposes the
+  registry size so the growth is observable.
+- **State is per-instance.** Running N replicas currently gives each client N times its intended
+  limit. Shared state in Redis is required for horizontal scaling.
+- **`X-Forwarded-For` is trusted when present.** The header is client-supplied and spoofable, so an
+  attacker could mint unlimited identities. It is only safe behind a proxy known to overwrite it,
+  and should be gated behind a configuration flag defaulting to off.
+
+## Getting started
+
+Requires JDK 21. Maven is not needed — the wrapper downloads it.
+
+```bash
+./mvnw test                # 25 tests
+./mvnw spring-boot:run     # starts on :8080
+```
+
+```bash
+# Consume the quota (default capacity 5, refill 2/sec)
+for i in $(seq 1 8); do
+  curl -s -o /dev/null -w "%{http_code}\n" -H "X-API-Key: demo" http://localhost:8080/api/hello
+done
+# 200 200 200 200 200 429 429 429
+```
+
+Run the benchmarks directly:
+
+```bash
+./mvnw -q compile
+java -cp target/classes com.gatekeeper.limiter.RaceConditionDemo
+```
+
+## Configuration
+
+| Property | Default | Description |
+|---|---|---|
+| `gatekeeper.ratelimit.enabled` | `true` | Master switch |
+| `gatekeeper.ratelimit.capacity` | `5` | Maximum burst |
+| `gatekeeper.ratelimit.refill-per-second` | `2` | Sustained rate |
+| `gatekeeper.ratelimit.algorithm` | `LOCK_FREE` | `LOCK_FREE` or `LOCKED` |
+| `gatekeeper.ratelimit.max-tracked-clients` | `100000` | Warn threshold for registry size |
+
+## Testing
+
+```
+TokenBucketTest                  17 tests   algorithm contract, run against all implementations
+ThreadSafetyTest                  3 tests   no over-admission under 10-thread load
+RateLimitFilterIntegrationTest    4 tests   full filter chain via MockMvc
+GatekeeperApplicationTests        1 test    context loads
+```
+
+The algorithm suite is parameterized over every implementation, so a new algorithm inherits the
+whole contract test and any behavioural drift fails immediately.
+
+## Roadmap
+
+- [ ] Redis-backed counters with atomic Lua scripts, for state shared across instances
+- [ ] Sliding window log and sliding window counter algorithms
+- [ ] Circuit breaker and upstream request routing with retry and jittered backoff
+- [ ] Prometheus metrics and a Grafana dashboard
+- [ ] Load testing with Gatling, and Docker Compose deployment
+
+## Tech stack
+
+Java 21 (LTS) · Spring Boot 4.0.7 · Maven · JUnit 5 · Docker
