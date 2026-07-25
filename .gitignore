@@ -31,3 +31,6 @@ build/
 
 ### VS Code ###
 .vscode/
+
+# Personal working notes - kept locally, not published
+docs/
