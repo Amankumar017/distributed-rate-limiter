@@ -56,10 +56,23 @@ public class RateLimitFilter extends OncePerRequestFilter {
         this.objectMapper = objectMapper;
     }
 
-    /** Health and metrics endpoints must stay reachable when a client is throttled. */
+    /**
+     * Paths that bypass rate limiting.
+     *
+     * Actuator is exempt because throttling a health check would make an
+     * orchestrator conclude a healthy instance is dead and restart it — turning
+     * a traffic spike into an outage.
+     *
+     * /upstream is the simulated external service used by the routing demo. It
+     * stands in for a system outside this gateway, so limiting it would be
+     * limiting the wrong side of the boundary.
+     */
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return !properties.isEnabled() || request.getRequestURI().startsWith("/actuator");
+        String uri = request.getRequestURI();
+        return !properties.isEnabled()
+                || uri.startsWith("/actuator")
+                || uri.startsWith("/upstream");
     }
 
     @Override

@@ -2,6 +2,7 @@ package com.gatekeeper.api;
 
 import com.gatekeeper.config.RateLimitProperties;
 import com.gatekeeper.gateway.RateLimiterProvider;
+import com.gatekeeper.resilience.CircuitBreaker;
 import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -19,10 +20,14 @@ public class DemoController {
 
     private final RateLimiterProvider provider;
     private final RateLimitProperties properties;
+    private final CircuitBreaker circuitBreaker;
 
-    public DemoController(RateLimiterProvider provider, RateLimitProperties properties) {
+    public DemoController(RateLimiterProvider provider,
+                          RateLimitProperties properties,
+                          CircuitBreaker circuitBreaker) {
         this.provider = provider;
         this.properties = properties;
+        this.circuitBreaker = circuitBreaker;
     }
 
     /** Cheap endpoint to fire load at. */
@@ -51,6 +56,18 @@ public class DemoController {
             body.put("keyTtlSeconds", properties.getKeyTtlSeconds());
             body.put("failOpen", properties.isFailOpen());
         }
+        return body;
+    }
+
+    /** Live circuit breaker state, for observing transitions during a demo. */
+    @GetMapping("/circuit")
+    public Map<String, Object> circuit() {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("breaker", circuitBreaker.name());
+        body.put("state", circuitBreaker.state().name());
+        body.put("failureRate", Math.round(circuitBreaker.failureRate() * 100) / 100.0);
+        body.put("recordedCalls", circuitBreaker.recordedCalls());
+        body.put("retryAfterMillis", circuitBreaker.retryAfterMillis());
         return body;
     }
 }

@@ -22,6 +22,10 @@ This project works through both problems and measures the result.
   instance, so replicas do not each grant a full quota
 - **Bounded memory** — Redis keys carry a TTL, so idle clients expire without an eviction sweep
 - **Configurable failure mode** — fail open or fail closed when Redis is unreachable
+- **Circuit breaker** — a hand-rolled CLOSED/OPEN/HALF_OPEN state machine that stops calling an
+  upstream known to be failing, with a bounded probe phase to test recovery
+- **Retry with full jitter** — exponential backoff randomised across the whole interval, applied
+  only to idempotent methods
 - **Per-client isolation** — each API key gets an independent budget, so one noisy client cannot
   consume another's quota
 - **Standards-compliant HTTP** — `429 Too Many Requests` with `Retry-After` and `X-RateLimit-*`
@@ -49,7 +53,19 @@ RateLimitFilter  (servlet filter, highest precedence)
   yes
    |
    v
-DispatcherServlet -> Controller
+DispatcherServlet -> ProxyController
+   |
+   v
+UpstreamRouter
+   |
+   +-- RetryPolicy      idempotent methods only, exponential backoff with full jitter
+   |      |
+   |      +-- CircuitBreaker    CLOSED -> OPEN -> HALF_OPEN
+   |             |
+   |             +-- open? --> 503 + Retry-After, upstream never contacted
+   |
+   v
+Upstream service
 ```
 
 Rate limiting runs as a **servlet filter** rather than an interceptor or an AOP aspect. A filter
@@ -103,6 +119,21 @@ refill of less than one token truncates to zero, so a slow-refilling bucket woul
 two threads can both create a bucket and one silently replaces the other, granting that client a
 fresh full budget.
 
+**Retry sits outside the circuit breaker.** Every attempt is then recorded, so the breaker can trip
+part-way through a retry sequence and reject the remaining attempts instantly. With the breaker on
+the outside, one request could hammer a dead upstream three times before the breaker saw a failure.
+
+**Retries are restricted to idempotent methods.** A timeout cannot distinguish "the request never
+arrived" from "it succeeded but the response was lost", so replaying a POST could duplicate an
+order. Making POST retryable requires an idempotency key the upstream honours.
+
+**4xx responses do not count as upstream failures.** They are the caller's mistake. Counting them
+would let one client trip the breaker for every other client.
+
+**The breaker window is bits in a `long`.** One bit per recent call means the failure count is a
+single `Long.bitCount`, and the entire breaker state fits in one immutable record that can be
+swapped by compare-and-swap. The trade-off is a hard ceiling of 64 calls per window.
+
 ### Distributed enforcement
 
 Capacity 5, requests alternating between two instances sharing one Redis:
@@ -119,6 +150,23 @@ req 7  -> instance A (:8080)  429
 
 Exactly five admissions across two JVMs. With per-instance state the same ten requests would have
 produced ten successes.
+
+### Circuit breaker
+
+Upstream switched to failing, requests sent through the gateway. `callsReceived` is the number of
+requests that actually reached the upstream:
+
+```
+req 1: HTTP 502   circuit OPEN, failureRate 0.5   upstream callsReceived: 3
+req 2: HTTP 503   circuit OPEN                    upstream callsReceived: 3
+req 3: HTTP 503   circuit OPEN                    upstream callsReceived: 3
+req 4: HTTP 503   circuit OPEN                    upstream callsReceived: 3
+```
+
+The upstream was contacted three times — the retry attempts of the first request — and never again.
+After repair and the cool-off, three successful probes closed the breaker and reset the window.
+
+Client errors do not trip it: ten upstream 400s left the failure rate at 0.0 and the breaker CLOSED.
 
 ## Known limitations
 
@@ -181,6 +229,14 @@ java -cp target/classes com.gatekeeper.limiter.RaceConditionDemo
 | `gatekeeper.ratelimit.key-ttl-seconds` | `3600` | Redis key TTL; must exceed a full refill period |
 | `gatekeeper.ratelimit.fail-open` | `true` | Admit (`true`) or reject (`false`) when Redis is down |
 | `gatekeeper.ratelimit.max-tracked-clients` | `100000` | Warn threshold for in-memory registry size |
+| `gatekeeper.gateway.upstream-base-url` | `http://localhost:8080/upstream` | Where `/gateway/**` is forwarded |
+| `gatekeeper.gateway.read-timeout-millis` | `2000` | Upstream read timeout |
+| `gatekeeper.gateway.window-size` | `20` | Calls the failure rate is computed over (max 64) |
+| `gatekeeper.gateway.minimum-calls` | `5` | Calls required before the breaker may trip |
+| `gatekeeper.gateway.failure-rate-threshold` | `0.5` | Rate at which the breaker opens |
+| `gatekeeper.gateway.open-duration-millis` | `5000` | Cool-off before probes are admitted |
+| `gatekeeper.gateway.half-open-probes` | `3` | Successful probes required to close |
+| `gatekeeper.gateway.max-attempts` | `3` | Total attempts including the first; `1` disables retry |
 
 ## Testing
 
@@ -189,6 +245,8 @@ TokenBucketTest                  17 tests   algorithm contract, run against all 
 ThreadSafetyTest                  3 tests   no over-admission under 10-thread load
 RateLimitFilterIntegrationTest    4 tests   full filter chain via MockMvc
 RedisRateLimitIntegrationTest     5 tests   Lua script, TTL and shared state against a real Redis
+CircuitBreakerTest               13 tests   every state transition, plus probe limits under 20 threads
+RetryAndBackoffTest              11 tests   backoff bounds, jitter spread, retry ordering rules
 GatekeeperApplicationTests        1 test    context loads
 ```
 
@@ -200,8 +258,10 @@ fails when Redis is unreachable, so a fresh checkout still builds green.
 
 - [x] Redis-backed counters with atomic Lua scripts, for state shared across instances
 - [ ] Testcontainers, so the Redis suite provisions its own instance
+- [x] Circuit breaker and upstream request routing with retry and jittered backoff
 - [ ] Sliding window log and sliding window counter algorithms
-- [ ] Circuit breaker and upstream request routing with retry and jittered backoff
+- [ ] Bulkhead limiting concurrent in-flight calls per upstream
+- [ ] Per-route breakers rather than one global breaker
 - [ ] Prometheus metrics and a Grafana dashboard
 - [ ] Load testing with Gatling, and Docker Compose deployment
 
