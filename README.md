@@ -16,14 +16,18 @@ This project works through both problems and measures the result.
 ## Features
 
 - **Token bucket rate limiting** with lazy, arithmetic refill — no background timer threads
-- **Three implementations** behind one interface: unsynchronised (a benchmark baseline),
-  lock-based, and lock-free via compare-and-swap
+- **Four implementations** behind one interface: unsynchronised (a benchmark baseline), lock-based,
+  lock-free via compare-and-swap, and Redis-backed
+- **Distributed enforcement** — an atomic Lua script keeps one shared budget per client across every
+  instance, so replicas do not each grant a full quota
+- **Bounded memory** — Redis keys carry a TTL, so idle clients expire without an eviction sweep
+- **Configurable failure mode** — fail open or fail closed when Redis is unreachable
 - **Per-client isolation** — each API key gets an independent budget, so one noisy client cannot
   consume another's quota
 - **Standards-compliant HTTP** — `429 Too Many Requests` with `Retry-After` and `X-RateLimit-*`
   headers
-- **Configurable at runtime** — algorithm, capacity and refill rate bind from configuration and are
-  validated at startup
+- **Configurable at runtime** — store, algorithm, capacity and refill rate bind from configuration
+  and are validated at startup
 - **Health endpoints exempt** from limiting, so a traffic spike cannot fail a liveness probe
 
 ## Architecture
@@ -36,7 +40,9 @@ RateLimitFilter  (servlet filter, highest precedence)
    |
    +-- ClientKeyResolver ---> API key, else client IP
    |
-   +-- RateLimiterRegistry --> ConcurrentHashMap<clientId, RateLimiter>
+   +-- RateLimiterProvider -+-> in-memory: ConcurrentHashMap<clientId, RateLimiter>
+   |                        |
+   |                        +-> redis: atomic Lua script, state shared across instances
    |
    +-- allowed? --- no ---> 429 + Retry-After   (controller never runs)
    |
@@ -97,25 +103,55 @@ refill of less than one token truncates to zero, so a slow-refilling bucket woul
 two threads can both create a bucket and one silently replaces the other, granting that client a
 fresh full budget.
 
+### Distributed enforcement
+
+Capacity 5, requests alternating between two instances sharing one Redis:
+
+```
+req 1  -> instance A (:8080)  200   remaining 4
+req 2  -> instance B (:8081)  200   remaining 3
+req 3  -> instance A (:8080)  200   remaining 2
+req 4  -> instance B (:8081)  200   remaining 1
+req 5  -> instance A (:8080)  200   remaining 0
+req 6  -> instance B (:8081)  429
+req 7  -> instance A (:8080)  429
+```
+
+Exactly five admissions across two JVMs. With per-instance state the same ten requests would have
+produced ten successes.
+
 ## Known limitations
 
-- **The registry does not evict.** Every distinct client is remembered for the lifetime of the
-  process, so a caller sending random API keys drives unbounded memory growth. Redis-backed state
-  with a per-key TTL addresses this and is the next milestone. `GET /api/limits` exposes the
-  registry size so the growth is observable.
-- **State is per-instance.** Running N replicas currently gives each client N times its intended
-  limit. Shared state in Redis is required for horizontal scaling.
 - **`X-Forwarded-For` is trusted when present.** The header is client-supplied and spoofable, so an
   attacker could mint unlimited identities. It is only safe behind a proxy known to overwrite it,
   and should be gated behind a configuration flag defaulting to off.
+- **Redis tests skip when Redis is absent** rather than provisioning one. Testcontainers would make
+  the suite self-contained.
+- **In-memory mode does not evict.** It remains the default for local development, where a Redis
+  dependency would be friction for no benefit; the Redis store is required for any real deployment.
 
 ## Getting started
 
 Requires JDK 21. Maven is not needed — the wrapper downloads it.
 
 ```bash
-./mvnw test                # 25 tests
-./mvnw spring-boot:run     # starts on :8080
+docker compose up -d       # Redis on :6379
+./mvnw test                # 30 tests
+./mvnw spring-boot:run     # starts on :8080, in-memory store
+```
+
+For distributed mode, activate the `redis` profile:
+
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.profiles=redis
+```
+
+To see enforcement hold across instances, start a second one on another port and alternate requests
+between them:
+
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.profiles=redis \
+  -Dspring-boot.run.arguments=--server.port=8081
 ```
 
 ```bash
@@ -140,8 +176,11 @@ java -cp target/classes com.gatekeeper.limiter.RaceConditionDemo
 | `gatekeeper.ratelimit.enabled` | `true` | Master switch |
 | `gatekeeper.ratelimit.capacity` | `5` | Maximum burst |
 | `gatekeeper.ratelimit.refill-per-second` | `2` | Sustained rate |
-| `gatekeeper.ratelimit.algorithm` | `LOCK_FREE` | `LOCK_FREE` or `LOCKED` |
-| `gatekeeper.ratelimit.max-tracked-clients` | `100000` | Warn threshold for registry size |
+| `gatekeeper.ratelimit.algorithm` | `LOCK_FREE` | `LOCK_FREE` or `LOCKED` (in-memory store only) |
+| `gatekeeper.ratelimit.store` | `MEMORY` | `MEMORY` or `REDIS` |
+| `gatekeeper.ratelimit.key-ttl-seconds` | `3600` | Redis key TTL; must exceed a full refill period |
+| `gatekeeper.ratelimit.fail-open` | `true` | Admit (`true`) or reject (`false`) when Redis is down |
+| `gatekeeper.ratelimit.max-tracked-clients` | `100000` | Warn threshold for in-memory registry size |
 
 ## Testing
 
@@ -149,15 +188,18 @@ java -cp target/classes com.gatekeeper.limiter.RaceConditionDemo
 TokenBucketTest                  17 tests   algorithm contract, run against all implementations
 ThreadSafetyTest                  3 tests   no over-admission under 10-thread load
 RateLimitFilterIntegrationTest    4 tests   full filter chain via MockMvc
+RedisRateLimitIntegrationTest     5 tests   Lua script, TTL and shared state against a real Redis
 GatekeeperApplicationTests        1 test    context loads
 ```
 
 The algorithm suite is parameterized over every implementation, so a new algorithm inherits the
-whole contract test and any behavioural drift fails immediately.
+whole contract test and any behavioural drift fails immediately. The Redis suite skips rather than
+fails when Redis is unreachable, so a fresh checkout still builds green.
 
 ## Roadmap
 
-- [ ] Redis-backed counters with atomic Lua scripts, for state shared across instances
+- [x] Redis-backed counters with atomic Lua scripts, for state shared across instances
+- [ ] Testcontainers, so the Redis suite provisions its own instance
 - [ ] Sliding window log and sliding window counter algorithms
 - [ ] Circuit breaker and upstream request routing with retry and jittered backoff
 - [ ] Prometheus metrics and a Grafana dashboard

@@ -47,6 +47,34 @@ public class RateLimitProperties {
     @Min(1)
     private int maxTrackedClients = 100_000;
 
+    /** Where bucket state lives. MEMORY is per-instance; REDIS is shared across instances. */
+    @NotNull
+    private Store store = Store.MEMORY;
+
+    /**
+     * How long an idle client's Redis key survives.
+     *
+     * Must comfortably exceed the time to refill a full bucket. If it expired
+     * sooner, a client could reset to a full bucket just by pausing, which
+     * would defeat the limit entirely.
+     */
+    @Min(1)
+    private long keyTtlSeconds = 3600;
+
+    /**
+     * What to do when Redis is unreachable: true admits requests, false rejects
+     * them. See {@code RedisTokenBucket} for the reasoning behind the default.
+     */
+    private boolean failOpen = true;
+
+    /** Backing store for rate limit state. */
+    public enum Store {
+        /** In-process map. Correct for one instance, wrong for several. */
+        MEMORY,
+        /** Shared Redis state with per-key TTL. Required for horizontal scaling. */
+        REDIS
+    }
+
     public boolean isEnabled() {
         return enabled;
     }
@@ -85,5 +113,29 @@ public class RateLimitProperties {
 
     public void setMaxTrackedClients(int maxTrackedClients) {
         this.maxTrackedClients = maxTrackedClients;
+    }
+
+    public Store getStore() {
+        return store;
+    }
+
+    public void setStore(Store store) {
+        this.store = store;
+    }
+
+    public long getKeyTtlSeconds() {
+        return keyTtlSeconds;
+    }
+
+    public void setKeyTtlSeconds(long keyTtlSeconds) {
+        this.keyTtlSeconds = keyTtlSeconds;
+    }
+
+    public boolean isFailOpen() {
+        return failOpen;
+    }
+
+    public void setFailOpen(boolean failOpen) {
+        this.failOpen = failOpen;
     }
 }

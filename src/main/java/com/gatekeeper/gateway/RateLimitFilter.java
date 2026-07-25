@@ -35,7 +35,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
     private static final String HEADER_REMAINING = "X-RateLimit-Remaining";
     private static final String HEADER_ALGORITHM = "X-RateLimit-Algorithm";
 
-    private final RateLimiterRegistry registry;
+    private final RateLimiterProvider provider;
     private final ClientKeyResolver keyResolver;
     private final RateLimitProperties properties;
     private final ObjectMapper objectMapper;
@@ -46,11 +46,11 @@ public class RateLimitFilter extends OncePerRequestFilter {
      * and lets a test construct the filter directly with stubs. Field injection
      * with {@code @Autowired} gives up all three.
      */
-    public RateLimitFilter(RateLimiterRegistry registry,
+    public RateLimitFilter(RateLimiterProvider provider,
                            ClientKeyResolver keyResolver,
                            RateLimitProperties properties,
                            ObjectMapper objectMapper) {
-        this.registry = registry;
+        this.provider = provider;
         this.keyResolver = keyResolver;
         this.properties = properties;
         this.objectMapper = objectMapper;
@@ -68,7 +68,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
                                     FilterChain chain) throws ServletException, IOException {
 
         String clientId = keyResolver.resolve(request);
-        RateLimiter limiter = registry.forClient(clientId);
+        RateLimiter limiter = provider.forClient(clientId);
 
         response.setHeader(HEADER_LIMIT, String.valueOf(properties.getCapacity()));
         response.setHeader(HEADER_ALGORITHM, limiter.name());
@@ -85,21 +85,36 @@ public class RateLimitFilter extends OncePerRequestFilter {
     private void reject(HttpServletResponse response, RateLimiter limiter, String clientId)
             throws IOException {
 
-        // Seconds until one token exists again, so the client knows how long to
-        // back off instead of hammering and making the overload worse.
-        long retryAfterSeconds = (long) Math.ceil(1.0 / properties.getRefillPerSecond());
-
         response.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
         response.setHeader(HEADER_REMAINING, "0");
-        response.setHeader(HttpHeaders.RETRY_AFTER, String.valueOf(retryAfterSeconds));
+        response.setHeader(HttpHeaders.RETRY_AFTER, String.valueOf(retryAfterSeconds(limiter)));
         response.setContentType(MediaType.APPLICATION_JSON_VALUE);
 
         objectMapper.writeValue(response.getWriter(), Map.of(
                 "error", "rate_limit_exceeded",
-                "message", "Request quota exhausted. Retry after " + retryAfterSeconds + "s.",
+                "message", "Request quota exhausted. Retry after "
+                        + retryAfterSeconds(limiter) + "s.",
                 "limit", properties.getCapacity(),
                 "refillPerSecond", properties.getRefillPerSecond(),
                 "algorithm", limiter.name(),
+                "store", provider.storeName(),
                 "clientId", clientId));
+    }
+
+    /**
+     * Seconds until the client may retry, so it backs off for a known interval
+     * instead of hammering and deepening the overload.
+     *
+     * The Redis limiter knows the exact shortfall because the script computes
+     * it; the in-memory ones do not, so we fall back to the time for a single
+     * token to refill. Either way the value is rounded up and floored at one
+     * second — a {@code Retry-After: 0} would invite an immediate retry.
+     */
+    private long retryAfterSeconds(RateLimiter limiter) {
+        long exactMillis = limiter.retryAfterMillis();
+        double seconds = exactMillis >= 0
+                ? exactMillis / 1000.0
+                : 1.0 / properties.getRefillPerSecond();
+        return Math.max(1, (long) Math.ceil(seconds));
     }
 }

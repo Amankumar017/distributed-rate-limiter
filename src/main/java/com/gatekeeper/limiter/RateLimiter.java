@@ -31,6 +31,17 @@ public interface RateLimiter {
      */
     long availableTokens();
 
+    /**
+     * Milliseconds until the most recent rejected request would have succeeded,
+     * or -1 if this implementation cannot say.
+     *
+     * Implementations that compute the shortfall exactly override this; callers
+     * fall back to deriving an estimate from the configured refill rate.
+     */
+    default long retryAfterMillis() {
+        return -1;
+    }
+
     /** Human-readable algorithm name, used in logs and response headers. */
     String name();
 }

@@ -1,0 +1,27 @@
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: gatekeeper-redis
+    ports:
+      - "6379:6379"
+    command:
+      # Persistence is off deliberately. Rate limit counters are short-lived and
+      # rebuildable, so paying for disk writes on every request would trade
+      # latency for durability we do not need. Losing the state on restart
+      # briefly grants everyone a full bucket, which is acceptable.
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      # Bound the memory a hostile key space can consume, and evict the
+      # least-recently-used keys rather than start rejecting writes.
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
